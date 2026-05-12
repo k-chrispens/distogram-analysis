@@ -1,17 +1,37 @@
 """count_cluster_within_rmsd.py
 
-For each row in a CSV of (PDB ID, PyMOL-style residue selection) pairs, count
-how many members of the protein's RCSB sequence-identity cluster (40 % by
-default) deposited on or before a configurable cutoff are within
---rmsd-threshold of the reference's altloc A and altloc B over the selected
-residues. Cluster members are stripped to highest-occupancy altloc (the AF3
-training-prep convention). Kabsch alignment uses the full chain backbone of
-sequence-aligned residues; the RMSD is computed on heavy atoms of the
-selected residues only, matched by atom name.
+For each row in a CSV of (PDB ID, PyMOL-style residue selection) pairs,
+assign every member of the protein's RCSB sequence-identity cluster (40 % by
+default) deposited on or before a configurable cutoff to either altloc A or
+altloc B of the reference, by argmax of a per-segment score:
+
+  --metric lddt  (default): per-residue LDDT over the full aligned chain
+                 (``biotite.structure.lddt`` with ``aggregation='residue'``,
+                 ``inclusion_radius=15``, ``distance_bins=(0.5, 1, 2, 4)``,
+                 ``exclude_same_residue=True``), then ``np.mean`` over the
+                 segment's residues. Mirrors sampleworks'
+                 ``AllAtomLDDT.compute(selection=...)`` plus the aggregation
+                 idiom in ``scripts/eval/lddt_evaluation_script.py`` (lines
+                 81–96). Single-residue segments score against the
+                 residue's contacts to other residues in the chain. Higher
+                 wins.
+  --metric rmsd: per-segment RMSD after a global Kabsch backbone fit. Lower
+                 wins.
+
+Each evaluable member is counted in exactly one of ``n_assigned_to_A`` /
+``n_assigned_to_B``. ``--threshold`` optionally gates the assignment (LDDT
+requires winner >= threshold; RMSD requires winner <= threshold); members
+that fail the gate stay in ``n_cluster_evaluated`` but are not assigned.
+
+Cluster members are loaded with one altloc per residue, controlled by
+``--member-altloc {occupancy, first}``. The reference protein itself is
+included in the count when its deposit_date <= cutoff (it appears in its
+own RCSB cluster by convention).
 
 Output: original CSV plus columns
-  - n_within_thresh_altloc_A
-  - n_within_thresh_altloc_B
+  - selection_part_index, selection_part
+  - metric, threshold, member_altloc, seq_identity
+  - n_assigned_to_A, n_assigned_to_B
   - n_cluster_evaluated  (denominator: cluster members actually scored)
   - n_selected_resids_missing_in_reference  (CSV resids not present in RCSB ref)
 """
@@ -178,11 +198,17 @@ def load_reference(
 
 def load_member(
     cif_path: str,
+    altloc: str = "occupancy",
 ) -> "struc.AtomArray":
-    """Load a cluster-member structure stripped to highest-occupancy altloc, no H, no HETATM."""
+    """Load a cluster-member structure with one altloc per residue, no H, no HETATM.
+
+    ``altloc`` is forwarded to ``pdbx.get_structure``; valid values include
+    ``"occupancy"`` (highest-occupancy altloc per residue, AF3 training-prep
+    convention) and ``"first"`` (first altloc encountered).
+    """
     cif = pdbx.CIFFile.read(cif_path)
     full = pdbx.get_structure(
-        cif, model=1, altloc="occupancy", extra_fields=["label_entity_id"]
+        cif, model=1, altloc=altloc, extra_fields=["label_entity_id"]
     )
     return full[(~full.hetero) & (full.element != "H")]
 
@@ -350,6 +376,88 @@ def compute_rmsd_to_reference(
     return out
 
 
+def compute_lddt_to_reference(
+    ref_chain: "struc.AtomArray",
+    mob_chain: "struc.AtomArray",
+    res_map: Dict[int, int],
+    parts: Sequence[Tuple[str, Sequence[int]]],
+    inclusion_radius: float = 15.0,
+    min_atoms_for_lddt: int = 4,
+) -> Dict[str, float]:
+    """Per-segment LDDT mirroring sampleworks' ``AllAtomLDDT.compute(selection=...)``.
+
+    Match ``ref_chain`` (one reference altloc) and ``mob_chain`` (the
+    altloc-stripped cluster member) atom-by-atom across the *whole aligned
+    chain* using ``res_map`` and atom-name intersection. Call
+    ``biotite.structure.lddt`` with ``aggregation='residue'``,
+    ``inclusion_radius`` (default 15 Å), ``distance_bins=(0.5, 1, 2, 4) Å``,
+    ``exclude_same_residue=True`` — same parameters as sampleworks
+    ``_calc_lddt``. This produces one LDDT score per residue, computed
+    against the residue's contacts to *other* residues in the full aligned
+    chain (so single-residue selections still get a meaningful score).
+
+    For each ``(part_text, part_resids)`` we then take ``np.mean`` over the
+    per-residue scores at the segment's residues — the canonical
+    sampleworks idiom from
+    ``sampleworks/review/scripts/eval/lddt_evaluation_script.py`` (lines
+    81–96).
+
+    Parts whose residues are absent from the residue alignment are omitted
+    from the output. Returns ``{part_text: mean_lddt}``.
+    """
+    ref_idx_list: List[int] = []
+    mob_idx_list: List[int] = []
+    for ref_rid in sorted(res_map.keys()):
+        mob_rid = res_map[ref_rid]
+        ref_local_idx = np.flatnonzero(ref_chain.res_id == ref_rid)
+        mob_local_idx = np.flatnonzero(mob_chain.res_id == mob_rid)
+        if len(ref_local_idx) == 0 or len(mob_local_idx) == 0:
+            continue
+        ref_names = list(ref_chain.atom_name[ref_local_idx])
+        mob_names = list(mob_chain.atom_name[mob_local_idx])
+        common = set(ref_names) & set(mob_names)
+        if not common:
+            continue
+        for name in common:
+            ri = ref_names.index(name)
+            mi = mob_names.index(name)
+            ref_idx_list.append(int(ref_local_idx[ri]))
+            mob_idx_list.append(int(mob_local_idx[mi]))
+
+    if len(ref_idx_list) < min_atoms_for_lddt:
+        return {}
+    ref_matched = ref_chain[np.array(ref_idx_list)]
+    mob_matched = mob_chain[np.array(mob_idx_list)]
+
+    try:
+        per_res = struc.lddt(
+            ref_matched,
+            mob_matched,
+            aggregation="residue",
+            inclusion_radius=inclusion_radius,
+            distance_bins=(0.5, 1.0, 2.0, 4.0),
+            exclude_same_residue=True,
+        )
+    except Exception:
+        return {}
+
+    starts = struc.get_residue_starts(ref_matched)
+    unique_rids = ref_matched.res_id[starts]
+    rid_to_score: Dict[int, float] = {}
+    for rid, score in zip(unique_rids, per_res):
+        s = float(score)
+        if np.isfinite(s):
+            rid_to_score[int(rid)] = s
+
+    out: Dict[str, float] = {}
+    for part_text, part_resids in parts:
+        seg_scores = [rid_to_score[r] for r in part_resids if r in rid_to_score]
+        if not seg_scores:
+            continue
+        out[part_text] = float(np.mean(seg_scores))
+    return out
+
+
 # --------------------------- per-protein orchestration ----------------------
 
 
@@ -358,8 +466,11 @@ def evaluate_protein(
     selection_str: str,
     clusters: Sequence[Set[str]],
     analyzer: PDBClusterAnalyzer,
-    rmsd_threshold: float,
+    metric: str,
+    threshold: Optional[float],
     max_workers: Optional[int],
+    lddt_inclusion_radius: float = 15.0,
+    member_altloc: str = "occupancy",
     verbose: bool = False,
 ) -> Tuple[
     List[Tuple[str, Tuple[int, ...]]],
@@ -370,22 +481,31 @@ def evaluate_protein(
 
     ``parts`` is the parsed selection in input order: list of
     ``(canonical_text, resids)``. ``part_stats`` maps each part_text to
-    ``{n_within_A, n_within_B, n_evaluated, n_missing}``.
+    ``{n_assigned_A, n_assigned_B, n_evaluated, n_missing}``.
     ``skipped_parts`` is the set of part_text values whose residues lack
     altloc A or B coverage in the reference (so a strict A-vs-B comparison
     isn't meaningful); these are dropped from the output entirely.
+
+    Each evaluable cluster member is assigned to whichever altloc has the
+    better per-segment score (higher LDDT or lower RMSD). When ``threshold``
+    is set, members whose winning score doesn't meet the gate (LDDT >=
+    threshold; RMSD <= threshold) increment ``n_evaluated`` only. Ties go
+    to A by convention.
 
     Failures (download / parse / no cluster) return zeros for every part so
     the caller can still emit one row per part. Diagnostic detail goes to
     stdout under ``--verbose``.
     """
+    if metric not in ("lddt", "rmsd"):
+        raise ValueError(f"unknown metric: {metric!r}")
+
     chain_id, parts = parse_selection(selection_str)
 
     def _zero_stats(part_missing: Dict[str, int]) -> Dict[str, Dict[str, int]]:
         return {
             pt: {
-                "n_within_A": 0,
-                "n_within_B": 0,
+                "n_assigned_A": 0,
+                "n_assigned_B": 0,
                 "n_evaluated": 0,
                 "n_missing": part_missing.get(pt, 0),
             }
@@ -474,13 +594,11 @@ def evaluate_protein(
             member_pdb_id, member_entity = entity.split("_", 1)
         except ValueError:
             return None
-        if member_pdb_id == protein_id:
-            return None  # skip self
         cif = analyzer._download_mmcif_cached(member_pdb_id)
         if cif is None:
             return None
         try:
-            member_polymer = load_member(cif)
+            member_polymer = load_member(cif, altloc=member_altloc)
         except Exception:
             return None
         chain = find_member_chain(member_polymer, member_entity, ref_seq)
@@ -497,17 +615,36 @@ def evaluate_protein(
         if not res_map:
             return None
         try:
-            rmsd_a_dict = compute_rmsd_to_reference(
-                ref_a, member_chain, res_map, parts_for_compute
-            )
-            rmsd_b_dict = compute_rmsd_to_reference(
-                ref_b, member_chain, res_map, parts_for_compute
-            )
+            if metric == "lddt":
+                score_a_dict = compute_lddt_to_reference(
+                    ref_a, member_chain, res_map, parts_for_compute,
+                    inclusion_radius=lddt_inclusion_radius,
+                )
+                score_b_dict = compute_lddt_to_reference(
+                    ref_b, member_chain, res_map, parts_for_compute,
+                    inclusion_radius=lddt_inclusion_radius,
+                )
+            else:
+                score_a_dict = compute_rmsd_to_reference(
+                    ref_a, member_chain, res_map, parts_for_compute
+                )
+                score_b_dict = compute_rmsd_to_reference(
+                    ref_b, member_chain, res_map, parts_for_compute
+                )
         except Exception:
             return None
-        if not rmsd_a_dict and not rmsd_b_dict:
+        if not score_a_dict and not score_b_dict:
             return None
-        return rmsd_a_dict, rmsd_b_dict
+        return score_a_dict, score_b_dict
+
+    def _winner_is_a(sa: float, sb: float) -> bool:
+        # higher LDDT wins / lower RMSD wins; ties go to A
+        return sa >= sb if metric == "lddt" else sa <= sb
+
+    def _passes_gate(score: float) -> bool:
+        if threshold is None:
+            return True
+        return score >= threshold if metric == "lddt" else score <= threshold
 
     workers = max_workers or min(16, max(4, (os.cpu_count() or 4) * 2))
     with ThreadPoolExecutor(max_workers=workers) as ex:
@@ -516,43 +653,53 @@ def evaluate_protein(
             res = fut.result()
             if res is None:
                 continue
-            rmsd_a_dict, rmsd_b_dict = res
+            score_a_dict, score_b_dict = res
             with counter_lock:
                 for part_text, _ in parts_for_compute:
-                    ra = rmsd_a_dict.get(part_text)
-                    rb = rmsd_b_dict.get(part_text)
-                    if ra is None or rb is None:
+                    sa = score_a_dict.get(part_text)
+                    sb = score_b_dict.get(part_text)
+                    if sa is None or sb is None:
                         continue
                     s = part_stats[part_text]
                     s["n_evaluated"] += 1
-                    if ra < rmsd_threshold:
-                        s["n_within_A"] += 1
-                    if rb < rmsd_threshold:
-                        s["n_within_B"] += 1
+                    winner_is_a = _winner_is_a(sa, sb)
+                    winner_score = sa if winner_is_a else sb
+                    if not _passes_gate(winner_score):
+                        continue
+                    if winner_is_a:
+                        s["n_assigned_A"] += 1
+                    else:
+                        s["n_assigned_B"] += 1
             if verbose:
                 ent = futures[fut]
                 mean_a = (
-                    sum(rmsd_a_dict.values()) / len(rmsd_a_dict)
-                    if rmsd_a_dict
+                    sum(score_a_dict.values()) / len(score_a_dict)
+                    if score_a_dict
                     else float("nan")
                 )
                 mean_b = (
-                    sum(rmsd_b_dict.values()) / len(rmsd_b_dict)
-                    if rmsd_b_dict
+                    sum(score_b_dict.values()) / len(score_b_dict)
+                    if score_b_dict
                     else float("nan")
                 )
                 print(
-                    f"    [{protein_id}] {ent}: rmsd_A_mean={mean_a:.3f}  "
-                    f"rmsd_B_mean={mean_b:.3f}  parts_evaluated={len(rmsd_a_dict)}"
+                    f"    [{protein_id}] {ent}: {metric}_A_mean={mean_a:.3f}  "
+                    f"{metric}_B_mean={mean_b:.3f}  "
+                    f"parts_evaluated={len(score_a_dict)}"
                 )
 
     if verbose:
+        gate_desc = (
+            ""
+            if threshold is None
+            else f" (gate: {metric} {'>=' if metric == 'lddt' else '<='} {threshold})"
+        )
         for part_text, _ in parts_for_compute:
             s = part_stats[part_text]
             print(
-                f"  [{protein_id}] {part_text} within {rmsd_threshold} A: "
-                f"A={s['n_within_A']}/{s['n_evaluated']}  "
-                f"B={s['n_within_B']}/{s['n_evaluated']}"
+                f"  [{protein_id}] {part_text} {metric} argmax{gate_desc}: "
+                f"A={s['n_assigned_A']}/{s['n_evaluated']}  "
+                f"B={s['n_assigned_B']}/{s['n_evaluated']}"
             )
 
     return (parts, part_stats, skipped_parts)
@@ -577,10 +724,39 @@ def main():
         help="RCSB sequence-identity cluster threshold percent (default: 40)",
     )
     p.add_argument(
+        "--metric",
+        choices=("lddt", "rmsd"),
+        default="lddt",
+        help="per-segment scoring metric for altloc-A vs altloc-B argmax "
+        "assignment (default: lddt)",
+    )
+    p.add_argument(
+        "--threshold",
         "--rmsd-threshold",
         type=float,
-        default=2.0,
-        help="RMSD threshold in angstroms (default: 2.0)",
+        default=None,
+        dest="threshold",
+        help="optional gate on the winning side's score; for --metric lddt "
+        "requires winner >= threshold, for --metric rmsd requires winner "
+        "<= threshold. Without a threshold every evaluable member is "
+        "argmax-assigned. --rmsd-threshold is accepted as a deprecated alias.",
+    )
+    p.add_argument(
+        "--lddt-inclusion-radius",
+        type=float,
+        default=15.0,
+        help="LDDT inclusion radius in angstroms (only used with "
+        "--metric lddt; default: 15.0). Distance bins are fixed at "
+        "(0.5, 1, 2, 4) Å to match sampleworks.",
+    )
+    p.add_argument(
+        "--member-altloc",
+        choices=("occupancy", "first"),
+        default="occupancy",
+        help="how to pick a single altloc per residue when loading cluster "
+        "members (default: occupancy = highest-occupancy altloc, AF3 "
+        "training-prep convention; alternative: first = first altloc "
+        "encountered).",
     )
     p.add_argument("--max-workers", type=int, default=None)
     p.add_argument(
@@ -619,10 +795,12 @@ def main():
     out_fieldnames = in_fieldnames + [
         "selection_part_index",
         "selection_part",
-        "rmsd_threshold",
+        "metric",
+        "threshold",
+        "member_altloc",
         "seq_identity",
-        "n_within_thresh_altloc_A",
-        "n_within_thresh_altloc_B",
+        "n_assigned_to_A",
+        "n_assigned_to_B",
         "n_cluster_evaluated",
         "n_selected_resids_missing_in_reference",
     ]
@@ -636,11 +814,12 @@ def main():
         os.replace(tmp, args.output_csv)
 
     # Treat --output-csv as a cache, keyed at the per-selection-part level.
-    # Cache key = (protein, selection_part_text, rmsd_threshold, seq_identity).
-    # Cutoff is implicit in the filename (per-cutoff CSV convention) and not
-    # validated against cached rows.
+    # Cache key = (protein, selection_part_text, metric, threshold,
+    # member_altloc, seq_identity). Cutoff is implicit in the filename
+    # (per-cutoff CSV convention) and not validated against cached rows.
+    threshold_str = "" if args.threshold is None else str(args.threshold)
     output_rows: List[Dict[str, str]] = []
-    key_to_index: Dict[Tuple[str, str, float, int], int] = {}
+    key_to_index: Dict[Tuple[str, str, str, str, str, int], int] = {}
 
     if (
         os.path.exists(args.output_csv)
@@ -652,7 +831,9 @@ def main():
             required = (
                 "selection_part_index",
                 "selection_part",
-                "rmsd_threshold",
+                "metric",
+                "threshold",
+                "member_altloc",
                 "seq_identity",
             )
             missing = [c for c in required if c not in cached_fieldnames]
@@ -664,7 +845,6 @@ def main():
                 )
             for cached_row in cache_reader:
                 try:
-                    cached_thresh = float(cached_row["rmsd_threshold"])
                     cached_identity = int(cached_row["seq_identity"])
                 except (TypeError, ValueError):
                     output_rows.append(cached_row)
@@ -672,7 +852,9 @@ def main():
                 key = (
                     cached_row.get("protein", "").strip(),
                     cached_row.get("selection_part", "").strip(),
-                    cached_thresh,
+                    cached_row.get("metric", "").strip(),
+                    cached_row.get("threshold", "").strip(),
+                    cached_row.get("member_altloc", "").strip(),
                     cached_identity,
                 )
                 output_rows.append(cached_row)
@@ -697,12 +879,14 @@ def main():
 
         # Identify which parts already have a cache hit so we can avoid the
         # per-protein compute entirely if every part is cached.
-        uncached_part_keys: List[Tuple[str, str, float, int]] = []
+        uncached_part_keys: List[Tuple[str, str, str, str, str, int]] = []
         for part_text, _ in parts:
             key = (
                 protein_id,
                 part_text,
-                args.rmsd_threshold,
+                args.metric,
+                threshold_str,
+                args.member_altloc,
                 args.seq_identity,
             )
             if key not in key_to_index:
@@ -728,16 +912,19 @@ def main():
                 selection,
                 clusters,
                 analyzer,
-                args.rmsd_threshold,
+                args.metric,
+                args.threshold,
                 args.max_workers,
+                lddt_inclusion_radius=args.lddt_inclusion_radius,
+                member_altloc=args.member_altloc,
                 verbose=args.verbose,
             )
         except Exception as e:
             print(f"  [{protein_id}] unhandled error: {e}", file=sys.stderr)
             part_stats = {
                 pt: {
-                    "n_within_A": 0,
-                    "n_within_B": 0,
+                    "n_assigned_A": 0,
+                    "n_assigned_B": 0,
                     "n_evaluated": 0,
                     "n_missing": 0,
                 }
@@ -756,7 +943,9 @@ def main():
             key = (
                 protein_id,
                 part_text,
-                args.rmsd_threshold,
+                args.metric,
+                threshold_str,
+                args.member_altloc,
                 args.seq_identity,
             )
             if key in key_to_index:
@@ -766,8 +955,8 @@ def main():
             stats = part_stats.get(
                 part_text,
                 {
-                    "n_within_A": 0,
-                    "n_within_B": 0,
+                    "n_assigned_A": 0,
+                    "n_assigned_B": 0,
                     "n_evaluated": 0,
                     "n_missing": 0,
                 },
@@ -777,10 +966,12 @@ def main():
                 {
                     "selection_part_index": idx,
                     "selection_part": part_text,
-                    "rmsd_threshold": args.rmsd_threshold,
+                    "metric": args.metric,
+                    "threshold": threshold_str,
+                    "member_altloc": args.member_altloc,
                     "seq_identity": args.seq_identity,
-                    "n_within_thresh_altloc_A": stats["n_within_A"],
-                    "n_within_thresh_altloc_B": stats["n_within_B"],
+                    "n_assigned_to_A": stats["n_assigned_A"],
+                    "n_assigned_to_B": stats["n_assigned_B"],
                     "n_cluster_evaluated": stats["n_evaluated"],
                     "n_selected_resids_missing_in_reference": stats["n_missing"],
                 }
