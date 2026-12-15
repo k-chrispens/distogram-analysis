@@ -28,18 +28,27 @@ Cluster members are loaded with one altloc per residue, controlled by
 included in the count when its deposit_date <= cutoff (it appears in its
 own RCSB cluster by convention).
 
-Output: original CSV plus columns
-  - selection_part_index, selection_part
-  - metric, threshold, member_altloc, seq_identity
-  - n_assigned_to_A, n_assigned_to_B
-  - n_cluster_evaluated  (denominator: cluster members actually scored)
-  - n_selected_resids_missing_in_reference  (CSV resids not present in RCSB ref)
+Output: an export folder (``--output-dir``) that follows the sampleworks
+evaluation data contract (RFC 0001, ``scripts/eval/DATA_CONTRACT.md``):
+  - training_cluster.csv: one row per selection part, with ``status`` and
+    ``reason`` and the values
+      - n_assigned  (JSON dictionary from altloc to members assigned to it)
+      - n_cluster_evaluated  (denominator: cluster members actually scored)
+      - n_unassigned  (scored members that failed the ``--threshold`` gate)
+      - n_selected_resids_missing_in_reference  (CSV resids not in RCSB ref)
+  - selections.csv, files.csv: the selection parts and the RCSB reference
+    mmCIF files they are made on
+  - evaluations.jsonl: the settings of the run, including the cutoff date
+  - manifest.json
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
+import io
+import json
 import os
 import re
 import sys
@@ -59,6 +68,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from get_RT_structures_from_cluster import PDBClusterAnalyzer  # noqa: E402
 
 BACKBONE_ATOMS = ("N", "CA", "C", "O")
+# Same as sampleworks, so a selection gets the same altloc_ids there and here.
+BLANK_ALTLOC_IDS = {"", ".", " ", "?"}
 
 SELECTION_PART = re.compile(
     r"^\s*chain\s+(\S+)\s+and\s+resi\s+(-?\d+)\s*-\s*(-?\d+)\s*$",
@@ -474,17 +485,17 @@ def evaluate_protein(
     verbose: bool = False,
 ) -> Tuple[
     List[Tuple[str, Tuple[int, ...]]],
-    Dict[str, Dict[str, int]],
-    Set[str],
+    Dict[str, Dict[str, object]],
 ]:
-    """Returns ``(parts, part_stats, skipped_parts)``.
+    """Returns ``(parts, part_stats)``.
 
     ``parts`` is the parsed selection in input order: list of
     ``(canonical_text, resids)``. ``part_stats`` maps each part_text to
-    ``{n_assigned_A, n_assigned_B, n_evaluated, n_missing}``.
-    ``skipped_parts`` is the set of part_text values whose residues lack
-    altloc A or B coverage in the reference (so a strict A-vs-B comparison
-    isn't meaningful); these are dropped from the output entirely.
+    ``{status, reason}``, plus ``altloc_ids`` when the reference was read
+    and ``{n_assigned_A, n_assigned_B, n_evaluated, n_missing}`` when the
+    status is ``success``. A part whose residues lack altloc A or B
+    coverage in the reference (so a strict A-vs-B comparison isn't
+    meaningful) has the status ``undefined``.
 
     Each evaluable cluster member is assigned to whichever altloc has the
     better per-segment score (higher LDDT or lower RMSD). When ``threshold``
@@ -492,30 +503,22 @@ def evaluate_protein(
     threshold; RMSD <= threshold) increment ``n_evaluated`` only. Ties go
     to A by convention.
 
-    Failures (download / parse / no cluster) return zeros for every part so
-    the caller can still emit one row per part. Diagnostic detail goes to
-    stdout under ``--verbose``.
+    Failures (download / parse / no cluster) return a ``skipped`` or
+    ``error`` status for every part so the caller can still emit one row per
+    part. Diagnostic detail goes to stdout under ``--verbose``.
     """
     if metric not in ("lddt", "rmsd"):
         raise ValueError(f"unknown metric: {metric!r}")
 
     chain_id, parts = parse_selection(selection_str)
 
-    def _zero_stats(part_missing: Dict[str, int]) -> Dict[str, Dict[str, int]]:
-        return {
-            pt: {
-                "n_assigned_A": 0,
-                "n_assigned_B": 0,
-                "n_evaluated": 0,
-                "n_missing": part_missing.get(pt, 0),
-            }
-            for pt, _ in parts
-        }
+    def _all_parts(status: str, reason: str) -> Dict[str, Dict[str, object]]:
+        return {pt: {"status": status, "reason": reason} for pt, _ in parts}
 
     ref_path = analyzer._download_mmcif_cached(protein_id)
     if ref_path is None:
         print(f"  [{protein_id}] reference mmCIF download failed", file=sys.stderr)
-        return (parts, _zero_stats({pt: 0 for pt, _ in parts}), set())
+        return (parts, _all_parts("skipped", "reference mmCIF download failed"))
 
     try:
         ref_a, ref_b, entity_id, ref_seq, ref_resids, altloc_letters = (
@@ -523,16 +526,32 @@ def evaluate_protein(
         )
     except Exception as e:
         print(f"  [{protein_id}] reference parse failed: {e}", file=sys.stderr)
-        return (parts, _zero_stats({pt: 0 for pt, _ in parts}), set())
+        return (parts, _all_parts("error", f"reference parse failed: {e}"))
 
     # Per-part missing-residue counts and present-residue subsets for compute.
     ref_resid_set = set(ref_resids)
     part_missing_count: Dict[str, int] = {}
     parts_for_compute: List[Tuple[str, Tuple[int, ...]]] = []
-    skipped_parts: Set[str] = set()
+    part_stats: Dict[str, Dict[str, object]] = {}
     for part_text, part_resids in parts:
         present = tuple(r for r in part_resids if r in ref_resid_set)
         part_missing_count[part_text] = len(part_resids) - len(present)
+        letters_in_part = set().union(*(altloc_letters.get(r, set()) for r in present))
+        part_stats[part_text] = {
+            "status": "success",
+            "reason": None,
+            "altloc_ids": sorted(letters_in_part - BLANK_ALTLOC_IDS),
+            "n_assigned_A": 0,
+            "n_assigned_B": 0,
+            "n_evaluated": 0,
+            "n_missing": part_missing_count[part_text],
+        }
+        if not present:
+            part_stats[part_text].update(
+                status="undefined",
+                reason="no selected residue is present in the reference",
+            )
+            continue
         if verbose and part_missing_count[part_text]:
             missing = [r for r in part_resids if r not in ref_resid_set]
             print(
@@ -559,7 +578,10 @@ def evaluate_protein(
                 f"{details} lack altloc A or B coverage",
                 file=sys.stderr,
             )
-            skipped_parts.add(part_text)
+            part_stats[part_text].update(
+                status="undefined",
+                reason=f"residue(s) {details} lack altloc A or B coverage",
+            )
             continue
         parts_for_compute.append((part_text, present))
 
@@ -570,7 +592,12 @@ def evaluate_protein(
             f"  [{protein_id}] no cluster contains entity {cluster_key}",
             file=sys.stderr,
         )
-        return (parts, _zero_stats(part_missing_count), skipped_parts)
+        for part_text, _ in parts_for_compute:
+            part_stats[part_text].update(
+                status="skipped",
+                reason=f"no cluster contains entity {cluster_key}",
+            )
+        return (parts, part_stats)
 
     if verbose:
         print(f"  [{protein_id}] cluster {cluster_key} has {len(cluster)} entities")
@@ -584,7 +611,6 @@ def evaluate_protein(
             f"deposit_date <= {analyzer.cutoff_date}"
         )
 
-    part_stats = _zero_stats(part_missing_count)
     counter_lock = threading.Lock()
 
     def process_member(
@@ -702,7 +728,133 @@ def evaluate_protein(
                 f"B={s['n_assigned_B']}/{s['n_evaluated']}"
             )
 
-    return (parts, part_stats, skipped_parts)
+    return (parts, part_stats)
+
+
+# ------------------------------ export writing ------------------------------
+#
+# The export follows the sampleworks evaluation data contract (RFC 0001,
+# scripts/eval/DATA_CONTRACT.md). sampleworks is not a dependency of this repo,
+# so the few lines of its writer that this script needs are repeated here. The
+# IDs are hashed as in sampleworks.utils.tracking, so the same selection of the
+# same file gets the same selection_id in a sampleworks export.
+
+CONTRACT_VERSION = 1
+JOB = "count_cluster_within_rmsd"
+JOB_VERSION = 1
+METRIC_VALUES = {
+    "n_assigned": "JSON dictionary",
+    "n_cluster_evaluated": "int64",
+    "n_unassigned": "int64",
+    "n_selected_resids_missing_in_reference": "int64",
+}
+CSV_COLUMNS = {
+    "training_cluster": [
+        "evaluation_id",
+        "selection_id",
+        "status",
+        "reason",
+        *METRIC_VALUES,
+    ],
+    "selections": [
+        "selection_id",
+        "file_id",
+        "selection_text",
+        "numbering",
+        "altloc_ids",
+    ],
+    "files": ["file_id", "path"],
+}
+# Rows with these statuses are kept when an export is resumed; the others
+# (error, skipped) may come from a failed download, so they are computed again.
+FINAL_STATUSES = ("success", "undefined")
+
+
+def hash_id(*described: object) -> str:
+    """Row ID: the MD5 of the JSON text of the things that the row describes."""
+    return hashlib.md5(json.dumps(described, sort_keys=True).encode()).hexdigest()
+
+
+def file_md5(path: str) -> str:
+    """MD5 of a file's bytes, which is the file's ``file_id``."""
+    with open(path, "rb") as fh:
+        return hashlib.file_digest(fh, "md5").hexdigest()
+
+
+def atomworks_selection(chain_id: str, resids: Sequence[int]) -> str:
+    """One selection part in the atomworks syntax, as sampleworks'
+    ``translate_selection`` writes it."""
+    return f"chain_id == '{chain_id}' and res_id >= {resids[0]} and res_id <= {resids[-1]}"
+
+
+def _csv_cell(value: object) -> str:
+    """A missing value is an empty cell, and a list or dictionary is JSON text."""
+    if value is None:
+        return ""
+    if isinstance(value, (list, dict)):
+        return json.dumps(value, sort_keys=True)
+    return str(value)
+
+
+def _replace_file(path: str, text: str) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="") as fh:
+        fh.write(text)
+    os.replace(tmp, path)
+
+
+def read_export_csv(export_dir: str, table: str) -> List[Dict[str, str]]:
+    with open(os.path.join(export_dir, f"{table}.csv"), encoding="utf-8", newline="") as fh:
+        return list(csv.DictReader(fh))
+
+
+def write_export(
+    export_dir: str,
+    settings: Dict[str, object],
+    tables: Dict[str, Sequence[Dict[str, object]]],
+) -> None:
+    """Write the ``training_cluster``, ``selections`` and ``files`` tables given
+    in ``tables``, the ``evaluations`` row of ``settings`` and ``manifest.json``."""
+    os.makedirs(export_dir, exist_ok=True)
+    for name, columns in CSV_COLUMNS.items():
+        buf = io.StringIO()
+        writer = csv.writer(buf, lineterminator="\n")
+        writer.writerow(columns)
+        writer.writerows([_csv_cell(row.get(c)) for c in columns] for row in tables[name])
+        _replace_file(os.path.join(export_dir, f"{name}.csv"), buf.getvalue())
+    evaluation = {
+        "evaluation_id": hash_id(JOB, JOB_VERSION, settings),
+        "job": JOB,
+        "version": JOB_VERSION,
+        "settings": settings,
+    }
+    _replace_file(
+        os.path.join(export_dir, "evaluations.jsonl"),
+        json.dumps(evaluation, sort_keys=True) + "\n",
+    )
+    here = os.path.dirname(os.path.abspath(__file__))
+    sources = ["count_cluster_within_rmsd.py", "get_RT_structures_from_cluster.py"]
+    manifest = {
+        "contract_version": CONTRACT_VERSION,
+        "written_by": {
+            "job": JOB,
+            "version": JOB_VERSION,
+            "source_md5": hash_id(
+                [[name, file_md5(os.path.join(here, name))] for name in sources]
+            ),
+        },
+        "tables": ["files", "selections", "evaluations", "training_cluster"],
+        "metrics": {
+            "training_cluster": {
+                "version": 1,
+                "ids": ["evaluation_id", "selection_id"],
+                "values": METRIC_VALUES,
+            }
+        },
+    }
+    _replace_file(
+        os.path.join(export_dir, "manifest.json"), json.dumps(manifest, indent=2) + "\n"
+    )
 
 
 # ----------------------------------- CLI ------------------------------------
@@ -711,7 +863,11 @@ def evaluate_protein(
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--input-csv", required=True)
-    p.add_argument("--output-csv", required=True)
+    p.add_argument(
+        "--output-dir",
+        required=True,
+        help="export folder to write; an export already there is resumed",
+    )
     p.add_argument(
         "--cutoff-date",
         required=True,
@@ -789,80 +945,52 @@ def main():
     print(f"  {len(clusters)} clusters loaded in {time.time() - t0:.1f}s")
 
     with open(args.input_csv, "r", encoding="utf-8") as fin:
-        reader = csv.DictReader(fin)
-        in_fieldnames = list(reader.fieldnames or [])
-        rows = list(reader)
-    out_fieldnames = in_fieldnames + [
-        "selection_part_index",
-        "selection_part",
-        "metric",
-        "threshold",
-        "member_altloc",
-        "seq_identity",
-        "n_assigned_to_A",
-        "n_assigned_to_B",
-        "n_cluster_evaluated",
-        "n_selected_resids_missing_in_reference",
-    ]
+        rows = list(csv.DictReader(fin))
 
-    def write_out(buf: List[Dict[str, str]]):
-        tmp = args.output_csv + ".tmp"
-        with open(tmp, "w", encoding="utf-8", newline="") as fout:
-            w = csv.DictWriter(fout, fieldnames=out_fieldnames)
-            w.writeheader()
-            w.writerows(buf)
-        os.replace(tmp, args.output_csv)
+    settings: Dict[str, object] = {
+        "metric": args.metric,
+        "member_altloc": args.member_altloc,
+        "seq_identity": args.seq_identity,
+        "cutoff_date": args.cutoff_date,
+        "lddt_inclusion_radius": args.lddt_inclusion_radius,
+    }
+    # The contract leaves an unused setting out instead of writing null.
+    if args.threshold is not None:
+        settings["threshold"] = args.threshold
+    evaluation_id = hash_id(JOB, JOB_VERSION, settings)
 
-    # Treat --output-csv as a cache, keyed at the per-selection-part level.
-    # Cache key = (protein, selection_part_text, metric, threshold,
-    # member_altloc, seq_identity). Cutoff is implicit in the filename
-    # (per-cutoff CSV convention) and not validated against cached rows.
-    threshold_str = "" if args.threshold is None else str(args.threshold)
-    output_rows: List[Dict[str, str]] = []
-    key_to_index: Dict[Tuple[str, str, str, str, str, int], int] = {}
-
-    if (
-        os.path.exists(args.output_csv)
-        and os.path.getsize(args.output_csv) > 0
-    ):
-        with open(args.output_csv, "r", encoding="utf-8") as fh:
-            cache_reader = csv.DictReader(fh)
-            cached_fieldnames = list(cache_reader.fieldnames or [])
-            required = (
-                "selection_part_index",
-                "selection_part",
-                "metric",
-                "threshold",
-                "member_altloc",
-                "seq_identity",
+    # Treat --output-dir as a cache, keyed by selection_id. The settings and
+    # the cutoff are in evaluation_id, so an export of another run is refused.
+    metric_rows: List[Dict[str, object]] = []
+    selections: Dict[str, Dict[str, object]] = {}
+    files: Dict[str, Dict[str, object]] = {}
+    if os.path.exists(os.path.join(args.output_dir, "training_cluster.csv")):
+        cached_rows = read_export_csv(args.output_dir, "training_cluster")
+        if any(r["evaluation_id"] != evaluation_id for r in cached_rows):
+            sys.exit(
+                f"The export in {args.output_dir} was written with other "
+                "settings or by another version of this script. Use another "
+                "--output-dir, or move it aside, then re-run."
             )
-            missing = [c for c in required if c not in cached_fieldnames]
-            if missing:
-                sys.exit(
-                    f"Output CSV {args.output_csv} is missing column(s) "
-                    f"{missing}; it was written by an older version of this "
-                    "script. Move it aside or delete it, then re-run."
-                )
-            for cached_row in cache_reader:
-                try:
-                    cached_identity = int(cached_row["seq_identity"])
-                except (TypeError, ValueError):
-                    output_rows.append(cached_row)
-                    continue
-                key = (
-                    cached_row.get("protein", "").strip(),
-                    cached_row.get("selection_part", "").strip(),
-                    cached_row.get("metric", "").strip(),
-                    cached_row.get("threshold", "").strip(),
-                    cached_row.get("member_altloc", "").strip(),
-                    cached_identity,
-                )
-                output_rows.append(cached_row)
-                key_to_index[key] = len(output_rows) - 1
+        metric_rows = [r for r in cached_rows if r["status"] in FINAL_STATUSES]
+        selections = {
+            r["selection_id"]: r for r in read_export_csv(args.output_dir, "selections")
+        }
+        files = {r["file_id"]: r for r in read_export_csv(args.output_dir, "files")}
         print(
-            f"Resuming from {args.output_csv} with {len(output_rows)} cached "
-            f"row(s). Verify the cutoff in the filename matches "
-            f"--cutoff-date {args.cutoff_date}."
+            f"Resuming from {args.output_dir} with {len(metric_rows)} cached row(s)."
+        )
+    done = {r["selection_id"] for r in metric_rows}
+
+    def write_out():
+        write_export(
+            args.output_dir,
+            settings,
+            {
+                "training_cluster": metric_rows,
+                "selections": list(selections.values()),
+                "files": list(files.values()),
+            },
         )
 
     for i, row in enumerate(rows, 1):
@@ -875,39 +1003,42 @@ def main():
             chain_id, parts = parse_selection(selection)
         except ValueError as e:
             print(f"  [{protein_id}] selection parse failed: {e}", file=sys.stderr)
+            metric_rows.append(
+                {
+                    "evaluation_id": evaluation_id,
+                    "status": "error",
+                    "reason": f"{protein_id}: selection parse failed: {e}",
+                }
+            )
+            write_out()
             continue
 
-        # Identify which parts already have a cache hit so we can avoid the
-        # per-protein compute entirely if every part is cached.
-        uncached_part_keys: List[Tuple[str, str, str, str, str, int]] = []
-        for part_text, _ in parts:
-            key = (
-                protein_id,
-                part_text,
-                args.metric,
-                threshold_str,
-                args.member_altloc,
-                args.seq_identity,
-            )
-            if key not in key_to_index:
-                uncached_part_keys.append(key)
+        # selection_id needs only the bytes of the reference, so a cache hit
+        # is known before the per-protein compute.
+        ref_path = analyzer._download_mmcif_cached(protein_id)
+        file_id = file_md5(ref_path) if ref_path else None
+        selection_ids = {
+            part_text: hash_id(file_id, atomworks_selection(chain_id, resids))
+            for part_text, resids in parts
+            if file_id
+        }
+        todo = [pt for pt, _ in parts if selection_ids.get(pt) not in done]
 
-        if not uncached_part_keys:
+        if not todo:
             print(
                 f"\n=== [{i}/{len(rows)}] {protein_id} === all "
                 f"{len(parts)} part(s) cached, skipping"
             )
             continue
 
-        cached_count = len(parts) - len(uncached_part_keys)
         print(
             f"\n=== [{i}/{len(rows)}] {protein_id} === "
-            f"{cached_count} part(s) cached, "
-            f"{len(uncached_part_keys)} to compute"
+            f"{len(parts) - len(todo)} part(s) cached, "
+            f"{len(todo)} to compute"
         )
 
         try:
-            _, part_stats, skipped_parts = evaluate_protein(
+            _, part_stats = evaluate_protein(
                 protein_id,
                 selection,
                 clusters,
@@ -922,64 +1053,49 @@ def main():
         except Exception as e:
             print(f"  [{protein_id}] unhandled error: {e}", file=sys.stderr)
             part_stats = {
-                pt: {
-                    "n_assigned_A": 0,
-                    "n_assigned_B": 0,
-                    "n_evaluated": 0,
-                    "n_missing": 0,
-                }
+                pt: {"status": "error", "reason": f"unhandled error: {e}"}
                 for pt, _ in parts
             }
-            skipped_parts = set()
 
-        if skipped_parts:
-            print(
-                f"  [{protein_id}] {len(skipped_parts)} of {len(parts)} part(s) "
-                f"dropped (altloc letters not A/B)",
-                file=sys.stderr,
-            )
-
-        for idx, (part_text, _) in enumerate(parts):
-            key = (
-                protein_id,
-                part_text,
-                args.metric,
-                threshold_str,
-                args.member_altloc,
-                args.seq_identity,
-            )
-            if key in key_to_index:
+        for part_text, resids in parts:
+            selection_id = selection_ids.get(part_text)
+            if selection_id in done:
                 continue  # leave the cached row untouched
-            if part_text in skipped_parts:
-                continue  # altloc-incomplete part: drop with warning, no row
-            stats = part_stats.get(
-                part_text,
-                {
-                    "n_assigned_A": 0,
-                    "n_assigned_B": 0,
-                    "n_evaluated": 0,
-                    "n_missing": 0,
-                },
-            )
-            new_row = dict(row)
-            new_row.update(
-                {
-                    "selection_part_index": idx,
-                    "selection_part": part_text,
-                    "metric": args.metric,
-                    "threshold": threshold_str,
-                    "member_altloc": args.member_altloc,
-                    "seq_identity": args.seq_identity,
-                    "n_assigned_to_A": stats["n_assigned_A"],
-                    "n_assigned_to_B": stats["n_assigned_B"],
-                    "n_cluster_evaluated": stats["n_evaluated"],
-                    "n_selected_resids_missing_in_reference": stats["n_missing"],
+            stats = part_stats[part_text]
+            new_row = {
+                "evaluation_id": evaluation_id,
+                "status": stats["status"],
+                "reason": stats["reason"],
+            }
+            if "altloc_ids" in stats:
+                # The reference was read, so the selection can be described.
+                new_row["selection_id"] = selection_id
+                selections[selection_id] = {
+                    "selection_id": selection_id,
+                    "file_id": file_id,
+                    "selection_text": atomworks_selection(chain_id, resids),
+                    "numbering": "author",
+                    "altloc_ids": stats["altloc_ids"],
                 }
-            )
-            output_rows.append(new_row)
-            key_to_index[key] = len(output_rows) - 1
+                files[file_id] = {"file_id": file_id, "path": ref_path}
+                done.add(selection_id)
+            else:
+                # No selections row says what this row is about, so the reason does.
+                new_row["reason"] = f"{protein_id} {part_text}: {stats['reason']}"
+            if stats["status"] == "success":
+                n_assigned = {"A": stats["n_assigned_A"], "B": stats["n_assigned_B"]}
+                new_row.update(
+                    {
+                        "n_assigned": n_assigned,
+                        "n_cluster_evaluated": stats["n_evaluated"],
+                        "n_unassigned": stats["n_evaluated"]
+                        - sum(n_assigned.values()),
+                        "n_selected_resids_missing_in_reference": stats["n_missing"],
+                    }
+                )
+            metric_rows.append(new_row)
 
-        write_out(output_rows)
+        write_out()
 
 
 if __name__ == "__main__":
